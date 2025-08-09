@@ -1,0 +1,567 @@
+HP: 100
+Ammo: 0
+Mats: 0
+Weapon: Pistol
+Players: 0
+Storm: 0%
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const hpEl = document.getElementById('hp');
+  const ammoEl = document.getElementById('ammo');
+  const matsEl = document.getElementById('mats');
+  const weaponEl = document.getElementById('weapon');
+  const aliveEl = document.getElementById('alive');
+  const stormEl = document.getElementById('storm');
+  const overlay = document.getElementById('overlay');
+  const message = document.getElementById('message');
+  const restartBtn = document.getElementById('restartBtn');
+
+  // Mobile controls
+  const joystick = document.getElementById('joystick');
+  const stick = document.getElementById('stick');
+  const shootBtn = document.getElementById('shootBtn');
+  const buildBtn = document.getElementById('buildBtn');
+  const medkitBtn = document.getElementById('medkitBtn');
+
+  // World settings
+  const WORLD_SIZE = 3000;
+  const HALF = WORLD_SIZE / 2;
+  const DT = 1/60;
+  const PLAYER_SIZE = 22;
+  const BOT_COUNT = 10;
+  const BULLET_SPEED = 900;
+  const WALL_SIZE = 64;
+  const STORM_SHRINK_TIME = 180; // seconds to final
+  const MIN_STORM_RADIUS = 200;
+
+  let state = null;
+
+  function randRange(a,b){return Math.random()*(b-a)+a}
+  function randInt(a,b){return Math.floor(randRange(a,b+1))}
+  function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
+  function dist(a,b){const dx=a.x-b.x, dy=a.y-b.y; return Math.hypot(dx,dy)}
+  function angle(a,b){return Math.atan2(b.y-a.y, b.x-a.x)}
+
+  function spawnLoot(n=40){
+    const items=[];
+    const types=["pistol","rifle","ammo","medkit","mats"];
+    for(let i=0;i<n;i++){
+      const t = types[randInt(0,types.length-1)];
+      items.push({
+        id:crypto.randomUUID(),
+        type:t,
+        x:randRange(-HALF+80, HALF-80),
+        y:randRange(-HALF+80, HALF-80),
+        picked:false
+      });
+    }
+    return items;
+  }
+
+  function makeWalls(n=30){
+    const ws=[];
+    for(let i=0;i<n;i++){
+      ws.push({
+        x:randRange(-HALF+WALL_SIZE, HALF-WALL_SIZE),
+        y:randRange(-HALF+WALL_SIZE, HALF-WALL_SIZE),
+        hp:150
+      });
+    }
+    return ws;
+  }
+
+  function spawnBots(n=BOT_COUNT){
+    const bots=[];
+    for(let i=0;i<n;i++){
+      bots.push({
+        id:crypto.randomUUID(),
+        x:randRange(-HALF+100, HALF-100),
+        y:randRange(-HALF+100, HALF-100),
+        hp:100,
+        weapon: Math.random()<0.6 ? "pistol" : "rifle",
+        ammo: 60,
+        mats: 50,
+        vx:0, vy:0,
+        target:null,
+        fireCooldown:0,
+        alive:true
+      });
+    }
+    return bots;
+  }
+
+  function newGame(){
+    const player = {
+      x:randRange(-HALF+100, HALF-100),
+      y:randRange(-HALF+100, HALF-100),
+      vx:0, vy:0,
+      hp:100,
+      weapon:"pistol",
+      ammo:30,
+      mats:50,
+      size:PLAYER_SIZE,
+      fireCooldown:0,
+      alive:true
+    };
+    state = {
+      time:0,
+      player,
+      bullets:[],
+      bots:spawnBots(),
+      loot:spawnLoot(),
+      walls:makeWalls(),
+      cam:{x:player.x,y:player.y},
+      input:{w:false,a:false,s:false,d:false,shoot:false,build:false,medkit:false,mouse:{x:0,y:0,down:false}},
+      storm:{
+        t:0,
+        radius:HALF*0.95, // start nearly full island
+        center:{x:0,y:0}
+      },
+      ended:false,
+      win:false
+    };
+    overlay.classList.add('hidden');
+  }
+
+  // Input
+  const keys = {};
+  window.addEventListener('keydown',e=>{
+    keys[e.key.toLowerCase()]=true;
+    if(e.key.toLowerCase()==="q"){state.input.build=true;}
+    if(e.key===" "){state.input.shoot=true;}
+    if(e.key.toLowerCase()==="e"){state.input.medkit=true;}
+  });
+  window.addEventListener('keyup',e=>{
+    keys[e.key.toLowerCase()]=false;
+  });
+  canvas.addEventListener('mousemove', e=>{
+    const rect = canvas.getBoundingClientRect();
+    state.input.mouse.x = e.clientX - rect.left;
+    state.input.mouse.y = e.clientY - rect.top;
+  });
+  canvas.addEventListener('mousedown', ()=> state.input.mouse.down=true);
+  window.addEventListener('mouseup', ()=> state.input.mouse.down=false);
+
+  // Mobile joystick & buttons
+  let joyActive=false, joyStart={x:0,y:0}, joyVec={x:0,y:0};
+  function setStick(x,y){
+    stick.style.left = x+"px";
+    stick.style.top  = y+"px";
+  }
+  joystick.addEventListener('touchstart', (e)=>{
+    e.preventDefault();
+    joyActive=true;
+    const rect = joystick.getBoundingClientRect();
+    const t = e.touches[0];
+    joyStart = {x:t.clientX - rect.left, y:t.clientY - rect.top};
+    setStick(joyStart.x-33, joyStart.y-33);
+  }, {passive:false});
+  joystick.addEventListener('touchmove', (e)=>{
+    e.preventDefault();
+    if(!joyActive) return;
+    const rect = joystick.getBoundingClientRect();
+    const t = e.touches[0];
+    const x = t.clientX - rect.left;
+    const y = t.clientY - rect.top;
+    const dx = x - joyStart.x;
+    const dy = y - joyStart.y;
+    const maxR = 50;
+    const len = Math.hypot(dx,dy);
+    const nx = (len>maxR? (dx/len)*maxR : dx);
+    const ny = (len>maxR? (dy/len)*maxR : dy);
+    setStick(joyStart.x + nx - 33, joyStart.y + ny - 33);
+    joyVec = {x:nx/maxR, y:ny/maxR};
+  }, {passive:false});
+  joystick.addEventListener('touchend', (e)=>{
+    joyActive=false;
+    joyVec = {x:0,y:0};
+    setStick(joystick.clientWidth/2 - 33, joystick.clientHeight/2 - 33);
+  });
+
+  shootBtn.addEventListener('touchstart', (e)=>{ e.preventDefault(); state.input.shoot=true; }, {passive:false});
+  shootBtn.addEventListener('touchend', (e)=>{ e.preventDefault(); state.input.shoot=false; }, {passive:false});
+  buildBtn.addEventListener('touchstart', (e)=>{ e.preventDefault(); state.input.build=true; }, {passive:false});
+  medkitBtn.addEventListener('touchstart', (e)=>{ e.preventDefault(); state.input.medkit=true; }, {passive:false});
+
+  restartBtn.addEventListener('click', newGame);
+
+  function updateInput(){
+    const i = state.input;
+    i.w = !!keys['w'];
+    i.a = !!keys['a'];
+    i.s = !!keys['s'];
+    i.d = !!keys['d'];
+    i.shoot = i.shoot || i.mouse.down;
+  }
+
+  function fire(entity, ang){
+    if(entity.fireCooldown>0) return;
+    const weapon = entity.weapon;
+    const stats = weapon==="rifle" ? {cd:0.12, dmg:20, spread:0.05} : {cd:0.28, dmg:12, spread:0.1};
+    if(entity.ammo<=0) return;
+    entity.fireCooldown = stats.cd;
+    entity.ammo--;
+    const s = stats.spread;
+    const a = ang + randRange(-s,s);
+    const speed = BULLET_SPEED;
+    const bx = entity.x + Math.cos(a)*26;
+    const by = entity.y + Math.sin(a)*26;
+    state.bullets.push({
+      x:bx, y:by, vx:Math.cos(a)*speed, vy:Math.sin(a)*speed, dmg:stats.dmg, ttl:1.5, owner:entity
+    });
+  }
+
+  function tryBuild(p){
+    if(p.mats < 10) return;
+    const a = Math.atan2(state.input.mouse.y - canvas.height/2, state.input.mouse.x - canvas.width/2);
+    const bx = p.x + Math.cos(a)*80;
+    const by = p.y + Math.sin(a)*80;
+    // snap to grid
+    const gx = Math.round(bx / WALL_SIZE) * WALL_SIZE;
+    const gy = Math.round(by / WALL_SIZE) * WALL_SIZE;
+    // don't overlap existing
+    if(state.walls.find(w => Math.hypot(w.x-gx, w.y-gy) < 10)) return;
+    state.walls.push({x:gx, y:gy, hp:150});
+    p.mats -= 10;
+  }
+
+  function useMedkit(p){
+    if(p.hp>=100) return;
+    // treat medkit like instant +35 if player has one in loot? We'll consume one from inventory tracked as "medkits" via loot pickup adding "medkit" as ammo type.
+    // Simpler: consume 1 if we have an internal counter.
+    p._medkits = p._medkits||0;
+    if(p._medkits<=0) return;
+    p._medkits--;
+    p.hp = clamp(p.hp + 35, 0, 100);
+  }
+
+  function pickup(player){
+    for(const item of state.loot){
+      if(item.picked) continue;
+      if(dist(player, item) < 28){
+        item.picked=true;
+        if(item.type==="pistol"){ player.weapon="pistol"; player.ammo+=18; }
+        if(item.type==="rifle"){ player.weapon="rifle"; player.ammo+=30; }
+        if(item.type==="ammo"){ player.ammo+=20; }
+        if(item.type==="medkit"){ player._medkits = (player._medkits||0)+1; }
+        if(item.type==="mats"){ player.mats+=20; }
+      }
+    }
+  }
+
+  function collideWalls(obj){
+    for(const w of state.walls){
+      const dx = obj.x - w.x;
+      const dy = obj.y - w.y;
+      const overlapX = (WALL_SIZE/2 + PLAYER_SIZE/2) - Math.abs(dx);
+      const overlapY = (WALL_SIZE/2 + PLAYER_SIZE/2) - Math.abs(dy);
+      if(overlapX>0 && overlapY>0){
+        if(overlapX < overlapY){
+          obj.x += (dx>0? overlapX : -overlapX);
+          obj.vx = 0;
+        } else{
+          obj.y += (dy>0? overlapY : -overlapY);
+          obj.vy = 0;
+        }
+      }
+    }
+  }
+
+  function updateStorm(dt){
+    const s = state.storm;
+    s.t += dt;
+    // Shrink radius linearly to MIN_STORM_RADIUS over STORM_SHRINK_TIME
+    const k = clamp(s.t / STORM_SHRINK_TIME, 0, 1);
+    s.radius = (HALF*0.95)*(1-k) + MIN_STORM_RADIUS*k;
+  }
+
+  function applyStormDamage(entity, dt){
+    const s=state.storm;
+    const d = dist(entity, s.center);
+    if(d > s.radius){
+      entity.hp -= 12*dt; // DPS outside storm
+    }
+  }
+
+  function updateBullets(dt){
+    const toRemove=[];
+    for(const b of state.bullets){
+      b.ttl -= dt;
+      if(b.ttl<=0){ toRemove.push(b); continue; }
+      b.x += b.vx*dt; b.y += b.vy*dt;
+      // collide with walls
+      for(const w of state.walls){
+        if(Math.abs(b.x-w.x) < WALL_SIZE/2 && Math.abs(b.y-w.y) < WALL_SIZE/2){
+          w.hp -= b.dmg;
+          if(w.hp<=0){
+            // remove wall
+            state.walls = state.walls.filter(x => x!==w);
+          }
+          toRemove.push(b);
+          break;
+        }
+      }
+      // collide with entities
+      function hitEntity(ent){
+        if(!ent.alive) return false;
+        if(Math.hypot(b.x-ent.x, b.y-ent.y) < 18){
+          ent.hp -= b.dmg;
+          toRemove.push(b);
+          if(ent.hp<=0){ ent.alive=false; }
+          return true;
+        }
+        return false;
+      }
+      if(toRemove.includes(b)) continue;
+      if(b.owner !== state.player) hitEntity(state.player);
+      for(const bot of state.bots){
+        if(b.owner === bot) continue;
+        if(hitEntity(bot)) break;
+      }
+    }
+    state.bullets = state.bullets.filter(b => !toRemove.includes(b));
+  }
+
+  function botThink(bot, dt){
+    if(!bot.alive) return;
+    // basic AI: move toward player if far, strafe if close, shoot when in range/LOS
+    const p = state.player;
+    const d = dist(bot, p);
+    const ang = angle(bot, p);
+    const speed = 180;
+    let ax=0, ay=0;
+    if(d>300){ ax = Math.cos(ang); ay = Math.sin(ang); }
+    else if(d<180){ ax = -Math.cos(ang); ay = -Math.sin(ang); }
+    // small strafe
+    const strafe = Math.PI/2 * (Math.random()<0.5?1:-1);
+    ax += 0.3*Math.cos(ang+strafe); ay+=0.3*Math.sin(ang+strafe);
+
+    // Normalize
+    const len = Math.hypot(ax,ay)||1;
+    bot.vx = (ax/len)*speed;
+    bot.vy = (ay/len)*speed;
+
+    // Shoot if in range and line of sight (rough)
+    if(d < 520){
+      // LOS: no wall between approximation (sample few points)
+      let los=true;
+      for(const w of state.walls){
+        // rough collision check on line segment
+        const wx=w.x, wy=w.y;
+        if(Math.abs(wx - (bot.x+p.x)/2) < WALL_SIZE && Math.abs(wy - (bot.y+p.y)/2) < WALL_SIZE){
+          // very rough blockage chance
+          if(Math.random()<0.2){ los=false; break; }
+        }
+      }
+      if(los){
+        fire(bot, ang);
+      }
+    }
+    // use medkit if low
+    if(bot.hp<45 && (bot._medkits||0)>0){
+      bot._medkits--; bot.hp = Math.min(100, bot.hp+35);
+    }
+    // pick random loot occasionally
+    if(Math.random()<0.01){
+      for(const item of state.loot){
+        if(item.picked) continue;
+        if(dist(bot,item)<26){
+          item.picked=true;
+          if(item.type==="pistol"){ bot.weapon="pistol"; bot.ammo+=18; }
+          if(item.type==="rifle"){ bot.weapon="rifle"; bot.ammo+=30; }
+          if(item.type==="ammo"){ bot.ammo+=20; }
+          if(item.type==="medkit"){ bot._medkits=(bot._medkits||0)+1; }
+          if(item.type==="mats"){ bot.mats+=20; }
+        }
+      }
+    }
+  }
+
+  function physics(entity, dt){
+    entity.x += entity.vx*dt;
+    entity.y += entity.vy*dt;
+    // clamp to world
+    entity.x = clamp(entity.x, -HALF+PLAYER_SIZE, HALF-PLAYER_SIZE);
+    entity.y = clamp(entity.y, -HALF+PLAYER_SIZE, HALF-PLAYER_SIZE);
+    collideWalls(entity);
+  }
+
+  function update(dt){
+    if(state.ended) return;
+    state.time += dt;
+
+    updateInput();
+
+    // Player movement
+    const p = state.player;
+    let mx = (state.input.d?1:0) - (state.input.a?1:0);
+    let my = (state.input.s?1:0) - (state.input.w?1:0);
+    // add mobile joystick
+    mx += joyVec.x;
+    my += joyVec.y;
+    const len = Math.hypot(mx,my)||1;
+    const speed = 230;
+    p.vx = (mx/len)*speed;
+    p.vy = (my/len)*speed;
+    physics(p, dt);
+
+    // Aim angle
+    const aim = Math.atan2(state.input.mouse.y - canvas.height/2, state.input.mouse.x - canvas.width/2);
+
+    // Player actions
+    p.fireCooldown = Math.max(0, p.fireCooldown - dt);
+    if(state.input.shoot){ fire(p, aim); state.input.shoot=false; }
+    if(state.input.build){ tryBuild(p); state.input.build=false; }
+    if(state.input.medkit){ useMedkit(p); state.input.medkit=false; }
+
+    pickup(p);
+
+    // Bots
+    for(const bot of state.bots){
+      if(!bot.alive) continue;
+      bot.fireCooldown = Math.max(0, bot.fireCooldown - dt);
+      botThink(bot, dt);
+      physics(bot, dt);
+    }
+
+    // Bullets + storm
+    updateBullets(dt);
+    updateStorm(dt);
+    applyStormDamage(p, dt);
+    for(const bot of state.bots){ applyStormDamage(bot, dt); }
+
+    // Camera follows
+    state.cam.x += (p.x - state.cam.x)*0.1;
+    state.cam.y += (p.y - state.cam.y)*0.1;
+
+    // Check win/lose
+    const aliveBots = state.bots.filter(b=>b.alive).length;
+    const aliveCount = aliveBots + (p.alive?1:0);
+    if(p.hp<=0 && p.alive){ p.alive=false; }
+    if(!p.alive || aliveCount<=1){
+      state.ended=true;
+      state.win = p.alive && aliveBots===0;
+      showEnd(state.win ? "Victory Royale! ð" : "Eliminated ð");
+    }
+
+    // UI
+    hpEl.textContent = Math.max(0, Math.round(p.hp));
+    ammoEl.textContent = p.ammo;
+    matsEl.textContent = p.mats;
+    weaponEl.textContent = p.weapon;
+    aliveEl.textContent = aliveCount;
+    stormEl.textContent = Math.round(100 * (1 - (state.storm.radius - MIN_STORM_RADIUS)/((HALF*0.95)-MIN_STORM_RADIUS))) + "%";
+  }
+
+  function showEnd(text){
+    message.textContent = text + " â Tap/Click Play Again";
+    overlay.classList.remove('hidden');
+  }
+
+  function draw(){
+    const {cam} = state;
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    // Convert world->screen
+    function sx(x){ return Math.round((x - cam.x) + canvas.width/2); }
+    function sy(y){ return Math.round((y - cam.y) + canvas.height/2); }
+
+    // Draw ground grid
+    ctx.fillStyle = "#1b2a2a";
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.strokeStyle = "rgba(255,255,255,0.05)";
+    ctx.lineWidth=1;
+    const step=64;
+    const startX = Math.floor((cam.x - canvas.width/2)/step)*step;
+    const endX   = Math.floor((cam.x + canvas.width/2)/step+1)*step;
+    const startY = Math.floor((cam.y - canvas.height/2)/step)*step;
+    const endY   = Math.floor((cam.y + canvas.height/2)/step+1)*step;
+    ctx.beginPath();
+    for(let x=startX;x<=endX;x+=step){
+      ctx.moveTo(sx(x), sy(startY)); ctx.lineTo(sx(x), sy(endY));
+    }
+    for(let y=startY;y<=endY;y+=step){
+      ctx.moveTo(sx(startX), sy(y)); ctx.lineTo(sx(endX), sy(y));
+    }
+    ctx.stroke();
+
+    // Storm circle
+    ctx.strokeStyle="rgba(100,150,255,0.9)";
+    ctx.lineWidth=4;
+    ctx.beginPath();
+    ctx.arc(sx(state.storm.center.x), sy(state.storm.center.y), state.storm.radius, 0, Math.PI*2);
+    ctx.stroke();
+
+    // Walls
+    for(const w of state.walls){
+      const x = sx(w.x), y = sy(w.y);
+      ctx.fillStyle="#5f6f7f";
+      ctx.fillRect(x-WALL_SIZE/2, y-WALL_SIZE/2, WALL_SIZE, WALL_SIZE);
+      // hp bar
+      ctx.fillStyle="#0f0";
+      const pct = clamp(w.hp/150,0,1);
+      ctx.fillRect(x-WALL_SIZE/2, y-WALL_SIZE/2-8, WALL_SIZE*pct, 4);
+    }
+
+    // Loot
+    for(const item of state.loot){
+      if(item.picked) continue;
+      const x=sx(item.x), y=sy(item.y);
+      ctx.fillStyle = item.type==="medkit" ? "#3f8" : (item.type==="mats" ? "#fd6" : "#8cf");
+      ctx.beginPath(); ctx.arc(x,y,10,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle="rgba(255,255,255,.85)"; ctx.font="12px sans-serif"; ctx.textAlign="center";
+      ctx.fillText(item.type, x, y-16);
+    }
+
+    // Bullets
+    ctx.fillStyle="#fffb";
+    for(const b of state.bullets){
+      ctx.beginPath(); ctx.arc(sx(b.x), sy(b.y), 3, 0, Math.PI*2); ctx.fill();
+    }
+
+    // Player
+    drawAgent(state.player, "#ffd24d");
+
+    // Bots
+    for(const bot of state.bots){
+      if(!bot.alive) continue;
+      drawAgent(bot, "#ff6b6b");
+    }
+  }
+
+  function drawAgent(a, color){
+    const {cam} = state;
+    const x = Math.round((a.x - cam.x) + canvas.width/2);
+    const y = Math.round((a.y - cam.y) + canvas.height/2);
+    ctx.fillStyle=color;
+    ctx.beginPath();
+    ctx.arc(x,y,PLAYER_SIZE/2,0,Math.PI*2);
+    ctx.fill();
+    // HP bar
+    ctx.fillStyle="#222";
+    ctx.fillRect(x-20,y-26,40,6);
+    ctx.fillStyle="#0f0";
+    ctx.fillRect(x-20,y-26,40*clamp(a.hp/100,0,1),6);
+  }
+
+  let last=performance.now();
+  function loop(t){
+    const dt = Math.min(0.033, (t-last)/1000);
+    last=t;
+    if(state) update(dt);
+    if(state) draw();
+    requestAnimationFrame(loop);
+  }
+
+  // Set canvas to window size
+  function resize(){
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  newGame();
+  requestAnimationFrame(loop);
+})();
